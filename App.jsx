@@ -1,558 +1,356 @@
 import React, { useEffect, useMemo, useState } from "react";
-import {
-  MapContainer,
-  TileLayer,
-  Marker,
-  Popup,
-  useMap,
-  useMapEvents
-} from "react-leaflet";
+import { MapContainer, TileLayer, Marker, Popup, Circle, useMap, useMapEvents } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import "./style.css";
 
-// Стартовая точка — Москва. Карту можно перемещать по всей России.
-const RUSSIA_CENTER = [55.751244, 37.618423];
+const RUSSIA_VIEW = [61.5, 96];
+const START_POINT = [55.751244, 37.618423];
+const RADIUS_OPTIONS = [1000, 3000, 5000, 10000, 15000];
 
-const CATEGORY_INFO = {
-  football: { label: "Футбол", icon: "⚽" },
-  basketball: { label: "Баскетбол", icon: "🏀" },
-  volleyball: { label: "Волейбол", icon: "🏐" },
-  tennis: { label: "Теннис", icon: "🎾" },
-  hockey: { label: "Хоккей и лёд", icon: "🏒" },
-  athletics: { label: "Лёгкая атлетика", icon: "🏃" },
-  workout: { label: "Воркаут и фитнес", icon: "💪" },
-  swimming: { label: "Бассейны", icon: "🏊" },
-  skate: { label: "Скейт-парки", icon: "🛹" },
-  combat: { label: "Единоборства", icon: "🥋" },
-  other: { label: "Другие виды спорта", icon: "🏟️" }
+const TYPES = {
+  football: { title: "Футбол", emoji: "⚽", color: "#16834b" },
+  basketball: { title: "Баскетбол", emoji: "🏀", color: "#e58a31" },
+  general: { title: "Универсальная площадка", emoji: "🏟️", color: "#5476d8" }
 };
 
-const ALL_CATEGORIES = [
-  { value: "all", label: "Все виды спорта" },
-  ...Object.entries(CATEGORY_INFO).map(([value, info]) => ({
-    value,
-    label: info.label
-  }))
-];
-
-const userIcon = L.divIcon({
-  className: "user-marker",
-  html: '<div class="user-dot"></div>',
-  iconSize: [20, 20],
-  iconAnchor: [10, 10]
+const iconFor = (kind) => L.divIcon({
+  className: "sport-marker-wrap",
+  html: '<div class="sport-marker ' + (kind || "general") + '">' + (TYPES[kind]?.emoji || "🏟️") + "</div>",
+  iconSize: [40, 40],
+  iconAnchor: [20, 20]
 });
 
-function makeSportIcon(category) {
-  const emoji = CATEGORY_INFO[category]?.icon || "🏟️";
-  return L.divIcon({
-    className: "football-marker",
-    html: `<div class="marker-inner">${emoji}</div>`,
-    iconSize: [36, 36],
-    iconAnchor: [18, 18]
-  });
+const pointIcon = L.divIcon({
+  className: "point-marker-wrap",
+  html: '<div class="point-marker"><span></span></div>',
+  iconSize: [28, 28],
+  iconAnchor: [14, 14]
+});
+
+function distanceKm(a, b, c, d) {
+  const rad = (v) => v * Math.PI / 180;
+  const x = Math.sin(rad(c - a) / 2) ** 2 +
+    Math.cos(rad(a)) * Math.cos(rad(c)) * Math.sin(rad(d - b) / 2) ** 2;
+  return 6371 * 2 * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
 }
 
-function getDistance(lat1, lon1, lat2, lon2) {
-  const R = 6371;
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) ** 2;
-
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+function sportValues(tags = {}) {
+  return String(tags.sport || tags["sport:primary"] || "")
+    .toLowerCase().split(/[;,]/).map((v) => v.trim()).filter(Boolean);
 }
 
-function classifySport(tags = {}) {
-  const sport = String(tags.sport || "").toLowerCase();
-  const leisure = String(tags.leisure || "").toLowerCase();
-  const amenity = String(tags.amenity || "").toLowerCase();
-  const building = String(tags.building || "").toLowerCase();
-  const name = String(tags.name || "").toLowerCase();
-  const text = `${sport} ${leisure} ${amenity} ${building} ${name}`;
-
-  if (/soccer|football|мини-футбол|футбол/.test(text)) return "football";
-  if (/basketball|баскетбол/.test(text)) return "basketball";
-  if (/volleyball|beachvolleyball|волейбол/.test(text)) return "volleyball";
-  if (/tennis|table_tennis|теннис/.test(text)) return "tennis";
-  if (/hockey|ice_hockey|хоккей|ice_rink/.test(text)) return "hockey";
-  if (/athletics|running|track|легкая атлетика|лёгкая атлетика/.test(text)) {
-    return "athletics";
-  }
-  if (/fitness|workout|exercise|calisthenics|воркаут|тренажер|тренажёр/.test(text)) {
-    return "workout";
-  }
-  if (/swimming| бассейн|pool|плавание/.test(` ${text}`)) return "swimming";
-  if (/skateboard|skate|скейт/.test(text)) return "skate";
-  if (/martial_arts|karate|judo|boxing|wrestling|единоборств|бокс|дзюдо|карате/.test(text)) {
-    return "combat";
-  }
-
-  // Если объект отмечен как спортивный, но конкретный вид спорта неизвестен.
-  return "other";
+function classify(tags = {}) {
+  const values = sportValues(tags);
+  const words = [tags.name, tags.description, tags.leisure, tags.amenity]
+    .filter(Boolean).join(" ").toLowerCase();
+  const football = values.some((v) => /soccer|football|futsal/.test(v)) || /футбол|soccer|football|futsal/.test(words);
+  const basketball = values.some((v) => /basketball/.test(v)) || /баскетбол|basketball/.test(words);
+  if (football && !basketball) return "football";
+  if (basketball && !football) return "basketball";
+  return "general";
 }
 
-function getObjectType(tags = {}, category) {
-  const leisure = String(tags.leisure || "").toLowerCase();
-  const amenity = String(tags.amenity || "").toLowerCase();
-  const building = String(tags.building || "").toLowerCase();
-
+function facilityType(tags = {}) {
+  const leisure = String(tags.leisure || "");
+  const amenity = String(tags.amenity || "");
+  const building = String(tags.building || "");
   if (leisure === "stadium") return "Стадион";
-  if (leisure === "sports_centre" || building === "sports_hall") {
-    return "Спортивный комплекс";
-  }
+  if (leisure === "sports_centre" || building === "sports_hall") return "Спортивный комплекс";
   if (leisure === "pitch") return "Спортивная площадка";
+  if (leisure === "fitness_station" || leisure === "fitness_centre") return "Зона уличных тренировок";
   if (leisure === "track") return "Беговая дорожка";
-  if (leisure === "fitness_station" || leisure === "fitness_centre") {
-    return "Спортивная зона / фитнес";
-  }
-  if (leisure === "ice_rink") return "Ледовая площадка";
-  if (leisure === "swimming_pool" || amenity === "swimming_pool") return "Бассейн";
-  if (leisure === "skatepark") return "Скейт-парк";
   if (amenity === "gym") return "Спортивный зал";
-  return CATEGORY_INFO[category]?.label || "Спортивный объект";
+  if (leisure === "ice_rink") return "Ледовая площадка";
+  return "Спортивная зона";
 }
 
-function MapController({ position, zoom }) {
+function surfaceLabel(tags = {}) {
+  const raw = tags.surface || tags["surface:material"];
+  if (!raw) return "Нет данных в OpenStreetMap";
+  const names = {
+    asphalt: "Асфальт", concrete: "Бетон", grass: "Натуральная трава",
+    "artificial_turf": "Искусственная трава", tartan: "Резиновое / тартановое покрытие",
+    rubber: "Резиновое покрытие", sand: "Песок", dirt: "Грунт",
+    wood: "Дерево", gravel: "Щебень / гравий", ground: "Грунт"
+  };
+  return String(raw).split(";").map((v) => names[v.trim()] || v.trim()).join(", ");
+}
+
+function indoorLabel(tags = {}) {
+  if (tags.indoor === "yes" || tags.building === "sports_hall" || tags.sport === "fitness") return "Закрытая площадка / помещение";
+  if (tags.indoor === "no" || tags.leisure === "pitch" || tags.leisure === "stadium" || tags.leisure === "fitness_station") return "Открытая площадка";
+  return "Не указано в OpenStreetMap";
+}
+
+function accessLabel(tags = {}) {
+  const access = String(tags.access || "").toLowerCase();
+  if (["private", "no", "customers", "members", "permit"].includes(access)) return "Доступ ограничен: " + access;
+  if (["yes", "permissive", "public"].includes(access)) return "Доступ открыт по данным карты";
+  if (tags.barrier === "fence" || tags.fenced === "yes") return "Есть ограждение; режим доступа не указан";
+  return "Режим доступа не указан";
+}
+
+function formatLabel(tags = {}, kind) {
+  const capacity = tags.capacity;
+  const name = String(tags.name || "").toLowerCase();
+  if (kind === "football") {
+    if (/мини-футбол|мини футбол|футзал/.test(name) || sportValues(tags).includes("futsal")) return "Мини-футбол / футзал";
+    if (tags["sport:format"]) return tags["sport:format"];
+    return "Формат (5×5, 7×7 или 11×11) не указан";
+  }
+  if (kind === "basketball") {
+    if (tags["basketball:3x3"] === "yes" || tags["sport:format"] === "3x3") return "Баскетбол 3×3";
+    return "Полная площадка или 3×3 — формат не указан";
+  }
+  if (tags.sport) return "Виды активности: " + String(tags.sport).replaceAll(";", ", ");
+  if (capacity) return "Вместимость: " + capacity;
+  return "Универсальное использование; точный формат не указан";
+}
+
+function hoursLabel(tags = {}) {
+  const hours = tags.opening_hours || tags["opening_hours:covid19"];
+  if (!hours) return "Расписание не опубликовано";
+  if (hours === "24/7") return "Круглосуточно";
+  return "График по карте: " + hours;
+}
+
+function addressLabel(tags = {}) {
+  const street = [tags["addr:street"], tags["addr:housenumber"]].filter(Boolean).join(", ");
+  return [tags["addr:city"] || tags["addr:place"], street].filter(Boolean).join(", ") || "Адрес не указан";
+}
+
+function normalize(element, origin) {
+  const tags = element.tags || {};
+  const lat = element.lat ?? element.center?.lat;
+  const lon = element.lon ?? element.center?.lon;
+  if (lat == null || lon == null) return null;
+  const kind = classify(tags);
+  return {
+    id: element.type + "-" + element.id,
+    name: tags.name || tags["name:ru"] || tags["name:en"] || TYPES[kind].title,
+    kind, type: facilityType(tags), lat, lon, tags,
+    surface: surfaceLabel(tags), indoor: indoorLabel(tags),
+    access: accessLabel(tags), format: formatLabel(tags, kind),
+    hours: hoursLabel(tags), address: addressLabel(tags),
+    distance: distanceKm(origin[0], origin[1], lat, lon)
+  };
+}
+
+function MapController({ focus, zoom }) {
   const map = useMap();
-
-  useEffect(() => {
-    map.flyTo(position, zoom, { duration: 1 });
-  }, [position, zoom, map]);
-
+  useEffect(() => { if (focus) map.flyTo(focus, zoom, { duration: 0.8 }); }, [focus, zoom, map]);
   return null;
 }
 
-// Запоминаем центр карты после ручного перемещения,
-// чтобы кнопка поиска искала именно в выбранной области.
-function MapViewportTracker({ onChange }) {
-  const map = useMapEvents({
-    moveend: () => {
-      const center = map.getCenter();
-      onChange([center.lat, center.lng]);
+function MapPicker({ onPick, onPan }) {
+  useMapEvents({
+    click(e) { onPick([e.latlng.lat, e.latlng.lng]); },
+    moveend(e) {
+      const c = e.target.getCenter();
+      onPan([c.lat, c.lng]);
     }
   });
-
   return null;
+}
+
+function InfoRow({ label, value }) {
+  return <div className="info-row"><span>{label}</span><strong>{value}</strong></div>;
 }
 
 export default function App() {
-  const [position, setPosition] = useState(RUSSIA_CENTER);
-  const [mapPosition, setMapPosition] = useState(RUSSIA_CENTER);
-  const [fields, setFields] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const [search, setSearch] = useState("");
+  const [searchPoint, setSearchPoint] = useState(START_POINT);
+  const [focus, setFocus] = useState(RUSSIA_VIEW);
+  const [zoom, setZoom] = useState(3.4);
   const [radius, setRadius] = useState(5000);
-  const [selectedField, setSelectedField] = useState(null);
-  const [zoom, setZoom] = useState(5);
-  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [items, setItems] = useState([]);
+  const [selected, setSelected] = useState(null);
+  const [filter, setFilter] = useState("all");
+  const [query, setQuery] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState("Нажми на карту, чтобы выбрать точку поиска, или найди площадки рядом с собой.");
+  const [searched, setSearched] = useState(false);
 
-  async function loadFields(coords = position, searchRadius = radius) {
+  async function searchArea(point = searchPoint, distance = radius) {
     setLoading(true);
-    setError("");
-    setFields([]);
-    setSelectedField(null);
-
-    const [lat, lon] = coords;
-
-    // Ищем спортивные площадки разных типов, а также объекты,
-    // у которых в OpenStreetMap указан тег sport.
-    const query = `
-      [out:json][timeout:40];
-      (
-        nwr(around:${searchRadius},${lat},${lon})["leisure"~"^(pitch|sports_centre|stadium|track|fitness_station|fitness_centre|ice_rink|swimming_pool|golf_course|water_park|horse_riding|skatepark)$"];
-        nwr(around:${searchRadius},${lat},${lon})["sport"];
-        nwr(around:${searchRadius},${lat},${lon})["amenity"~"^(gym|swimming_pool)$"];
-        nwr(around:${searchRadius},${lat},${lon})["building"="sports_hall"];
-      );
-      out center tags;
-    `;
-
+    setMessage("Ищем спортивные объекты в выбранной области…");
+    setSelected(null);
+    const [lat, lon] = point;
+    const q = '[out:json][timeout:35];(' +
+      'nwr(around:' + distance + ',' + lat + ',' + lon + ')["sport"];' +
+      'nwr(around:' + distance + ',' + lat + ',' + lon + ')["leisure"~"^(pitch|sports_centre|stadium|fitness_station|fitness_centre|track|ice_rink)$"];' +
+      'nwr(around:' + distance + ',' + lat + ',' + lon + ')["amenity"~"^(gym|sports_centre)$"];' +
+      'nwr(around:' + distance + ',' + lat + ',' + lon + ')["building"="sports_hall"];' +
+      ');out center tags;';
     const servers = [
       "https://overpass-api.de/api/interpreter",
-      "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-      "https://overpass.private.coffee/api/interpreter"
+      "https://overpass.private.coffee/api/interpreter",
+      "https://maps.mail.ru/osm/tools/overpass/api/interpreter"
     ];
-
     try {
-      let data = null;
+      let payload = null;
       let lastError = null;
-
       for (const server of servers) {
         try {
           const response = await fetch(server, {
             method: "POST",
-            body: new URLSearchParams({ data: query })
+            headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+            body: new URLSearchParams({ data: q })
           });
-
-          if (!response.ok) {
-            lastError = new Error(`Сервер ответил: ${response.status}`);
-            continue;
-          }
-
-          const result = await response.json();
-
-          if (Array.isArray(result.elements)) {
-            data = result;
-            break;
-          }
-
-          lastError = new Error("Сервер вернул неполные данные");
-        } catch (requestError) {
-          lastError = requestError;
-        }
+          if (!response.ok) throw new Error("Сервер карты ответил " + response.status);
+          const data = await response.json();
+          if (!Array.isArray(data.elements)) throw new Error("Некорректный ответ карты");
+          payload = data;
+          break;
+        } catch (e) { lastError = e; }
       }
-
-      if (!data) {
-        throw lastError || new Error("Не удалось подключиться к серверам карты");
-      }
-
-      const uniqueObjects = new Map();
-
-      data.elements.forEach((item) => {
-        const objectLat = item.lat ?? item.center?.lat;
-        const objectLon = item.lon ?? item.center?.lon;
-
-        if (objectLat == null || objectLon == null) return;
-
-        const tags = item.tags || {};
-        const category = classifySport(tags);
-        const id = `${item.type || "object"}-${item.id}`;
-
-        if (uniqueObjects.has(id)) return;
-
-        uniqueObjects.set(id, {
-          id,
-          name:
-            tags.name ||
-            tags["name:ru"] ||
-            tags["name:en"] ||
-            CATEGORY_INFO[category].label,
-          lat: objectLat,
-          lon: objectLon,
-          category,
-          categoryLabel: CATEGORY_INFO[category].label,
-          objectType: getObjectType(tags, category),
-          sport: tags.sport || "",
-          address: [
-            tags["addr:city"],
-            tags["addr:street"],
-            tags["addr:housenumber"]
-          ].filter(Boolean).join(", "),
-          distance: getDistance(lat, lon, objectLat, objectLon)
-        });
+      if (!payload) throw lastError || new Error("Сервисы карты временно недоступны");
+      const unique = new Map();
+      payload.elements.forEach((el) => {
+        const item = normalize(el, point);
+        if (item) unique.set(item.id, item);
       });
-
-      const result = Array.from(uniqueObjects.values());
-      result.sort((a, b) => a.distance - b.distance);
-      setFields(result);
-
-      if (result.length === 0) {
-        setError("В этой области пока не найдено отмеченных спортивных объектов. Попробуй изменить радиус или переместить карту.");
-      }
-    } catch (requestError) {
-      console.error(requestError);
-      setError("Не удалось загрузить спортивные объекты. Попробуй ещё раз через несколько секунд.");
-    } finally {
-      setLoading(false);
-    }
+      const found = Array.from(unique.values()).sort((a, b) => a.distance - b.distance);
+      setItems(found);
+      setSearched(true);
+      setMessage(found.length
+        ? "Найдено объектов: " + found.length + ". Данные зависят от заполненности OpenStreetMap."
+        : "В этой области объектов не найдено. Попробуй увеличить радиус или выбрать другую точку.");
+    } catch (e) {
+      console.error(e);
+      setMessage("Не удалось загрузить данные. Попробуй ещё раз немного позже.");
+    } finally { setLoading(false); }
   }
 
-  function locateUser() {
+  function locateMe() {
     if (!navigator.geolocation) {
-      setError("Твой браузер не поддерживает геолокацию.");
+      setMessage("Геолокация не поддерживается браузером.");
       return;
     }
-
     setLoading(true);
-    setError("");
-
     navigator.geolocation.getCurrentPosition(
-      (result) => {
-        const coords = [
-          result.coords.latitude,
-          result.coords.longitude
-        ];
-
-        setPosition(coords);
-        setMapPosition(coords);
+      ({ coords }) => {
+        const p = [coords.latitude, coords.longitude];
+        setSearchPoint(p);
+        setFocus(p);
         setZoom(13);
-        loadFields(coords, radius);
+        searchArea(p, radius);
       },
       () => {
         setLoading(false);
-        setError("Разреши доступ к местоположению в браузере или перемести карту вручную.");
+        setMessage("Не удалось определить местоположение. Можно выбрать точку нажатием на карту.");
       },
-      {
-        enableHighAccuracy: true,
-        timeout: 15000
-      }
+      { enableHighAccuracy: true, timeout: 15000 }
     );
   }
 
-  useEffect(() => {
-    loadFields(RUSSIA_CENTER, radius);
-    // Первоначальная загрузка объектов около стартовой точки.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const filteredFields = useMemo(() => {
-    const normalizedSearch = search.trim().toLowerCase();
-
-    return fields.filter((field) => {
-      const matchesSearch =
-        field.name.toLowerCase().includes(normalizedSearch) ||
-        field.objectType.toLowerCase().includes(normalizedSearch) ||
-        field.categoryLabel.toLowerCase().includes(normalizedSearch) ||
-        field.address.toLowerCase().includes(normalizedSearch);
-
-      const matchesCategory =
-        categoryFilter === "all" || field.category === categoryFilter;
-
-      return matchesSearch && matchesCategory;
+  const filtered = useMemo(() => {
+    const s = query.trim().toLowerCase();
+    return items.filter((item) => {
+      const matchesKind = filter === "all" || item.kind === filter || (filter === "general" && item.kind === "general");
+      const matchesText = !s || [item.name, item.type, item.address, item.format].join(" ").toLowerCase().includes(s);
+      return matchesKind && matchesText;
     });
-  }, [fields, search, categoryFilter]);
+  }, [items, filter, query]);
 
   return (
-    <div className="app">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-icon">🏟️</div>
-          <div>
-            <h1>Sports Map</h1>
-            <p>Найди спортивную площадку</p>
+    <div className="app-shell">
+      <aside className="side-panel">
+        <header className="brand-row">
+          <div className="brand-mark">S<span>+</span></div>
+          <div><div className="brand-name">SPORTSMAP</div><div className="brand-sub">RUSSIA · ACTIVE CITY</div></div>
+          <div className="live-chip"><i /> LIVE MAP</div>
+        </header>
+
+        <section className="intro">
+          <div className="eyebrow">ЕДИНАЯ КАРТА СПОРТА</div>
+          <h1>Найди место<br /><em>для движения.</em></h1>
+          <p>Спортивные площадки, корты и зоны тренировок рядом с тобой или в любой точке России.</p>
+        </section>
+
+        <div className="search-field"><span>⌕</span><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Название, адрес или объект" /></div>
+
+        <button className="geo-button" onClick={locateMe}><span>◎</span> Найти рядом со мной <b>↗</b></button>
+
+        <section className="control-card">
+          <div className="section-head"><span>ТОЧКА ПОИСКА</span><span className="muted">НАЖМИ НА КАРТУ</span></div>
+          <div className="point-coords">{searchPoint[0].toFixed(4)}° N <span>/</span> {searchPoint[1].toFixed(4)}° E</div>
+          <div className="radius-head"><span>Радиус поиска</span><strong>{radius / 1000} км</strong></div>
+          <input className="radius-slider" type="range" min="1000" max="15000" step="1000" value={radius} onChange={(e) => setRadius(Number(e.target.value))} />
+          <div className="range-ends"><span>1 км</span><span>15 км</span></div>
+          <button className="search-area-button" onClick={() => searchArea() } disabled={loading}>{loading ? "Идёт поиск…" : "Искать в этой области"} <span>→</span></button>
+        </section>
+
+        <section className="filter-section">
+          <div className="section-head"><span>КАТЕГОРИИ</span><span className="muted">ФИЛЬТР</span></div>
+          <div className="filter-grid">
+            <button className={filter === "all" ? "filter active" : "filter"} onClick={() => setFilter("all")}><span>✳</span>Все</button>
+            <button className={filter === "football" ? "filter active" : "filter"} onClick={() => setFilter("football")}><span>⚽</span>Футбол</button>
+            <button className={filter === "basketball" ? "filter active" : "filter"} onClick={() => setFilter("basketball")}><span>🏀</span>Баскетбол</button>
+            <button className={filter === "general" ? "filter active" : "filter"} onClick={() => setFilter("general")}><span>🏟</span>Другие</button>
           </div>
-        </div>
+        </section>
 
-        <div className="search-box">
-          <span>⌕</span>
-          <input
-            type="text"
-            placeholder="Поиск площадки или адреса..."
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-          />
-        </div>
-
-        <button className="location-button" onClick={locateUser}>
-          ◎ Найти рядом со мной
-        </button>
-
-        <div className="radius-box">
-          <div className="radius-header">
-            <span>Радиус поиска</span>
-            <strong>{radius / 1000} км</strong>
-          </div>
-
-          <input
-            type="range"
-            min="1000"
-            max="15000"
-            step="1000"
-            value={radius}
-            onChange={(event) => setRadius(Number(event.target.value))}
-          />
-
-          <div className="range-labels">
-            <span>1 км</span>
-            <span>15 км</span>
-          </div>
-
-          <button
-            className="apply-button"
-            onClick={() => loadFields(mapPosition, radius)}
-          >
-            Искать в этой области
-          </button>
-        </div>
-
-        <div className="radius-box">
-          <div className="radius-header">
-            <span>Вид спорта</span>
-          </div>
-          <select
-            value={categoryFilter}
-            onChange={(event) => setCategoryFilter(event.target.value)}
-            style={{
-              width: "100%",
-              padding: "11px",
-              marginTop: "10px",
-              border: "1px solid #e1e7e2",
-              borderRadius: "10px",
-              background: "#fff",
-              color: "#26352b",
-              fontSize: "14px"
-            }}
-          >
-            {ALL_CATEGORIES.map((category) => (
-              <option key={category.value} value={category.value}>
-                {category.label}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="results-header">
-          <h2>Спортивные объекты</h2>
-          <span className="count">{filteredFields.length}</span>
-        </div>
-
-        <div className="field-list">
-          {loading && (
-            <div className="empty-state">
-              <div className="loader" />
-              <p>Ищем спортивные объекты...</p>
-            </div>
-          )}
-
-          {!loading && error && (
-            <div className="empty-state">
-              <p>{error}</p>
-              <button onClick={() => loadFields(mapPosition, radius)}>
-                Повторить
-              </button>
-            </div>
-          )}
-
-          {!loading && !error && filteredFields.length === 0 && (
-            <div className="empty-state">
-              <p>Объекты не найдены</p>
-              <span>Попробуй изменить фильтр или увеличить радиус поиска</span>
-            </div>
-          )}
-
-          {!loading &&
-            !error &&
-            filteredFields.map((field) => (
-              <button
-                className={`field-card ${
-                  selectedField?.id === field.id ? "selected" : ""
-                }`}
-                key={field.id}
-                onClick={() => {
-                  setSelectedField(field);
-                  setMapPosition([field.lat, field.lon]);
-                  setZoom(17);
-                }}
-              >
-                <div className="field-card-top">
-                  <div className="field-icon">
-                    {CATEGORY_INFO[field.category]?.icon || "🏟️"}
-                  </div>
-                  <div className="field-distance">
-                    {field.distance < 1
-                      ? `${Math.round(field.distance * 1000)} м`
-                      : `${field.distance.toFixed(1)} км`}
-                  </div>
-                </div>
-
-                <h3>{field.name}</h3>
-
-                <div className="field-meta">
-                  {field.objectType} · {field.categoryLabel}
-                </div>
-                {field.address && (
-                  <div className="field-meta">📍 {field.address}</div>
-                )}
+        <section className="results-section">
+          <div className="results-title"><div><div className="section-head">ОБЪЕКТЫ ВЫБРАННОЙ ОБЛАСТИ</div><h2>Спортивные места</h2></div><div className="result-count">{filtered.length}</div></div>
+          <div className="results-list">
+            {loading && <div className="empty-results"><div className="spinner" /><p>Загружаем карту объектов…</p></div>}
+            {!loading && filtered.map((item) => (
+              <button key={item.id} className={"facility-card " + (selected?.id === item.id ? "chosen" : "")} onClick={() => { setSelected(item); setFocus([item.lat, item.lon]); setZoom(16); }}>
+                <div className={"facility-icon " + item.kind}>{TYPES[item.kind].emoji}</div>
+                <div className="facility-main"><strong>{item.name}</strong><span>{item.type} · {TYPES[item.kind].title}</span><small>{item.distance < 1 ? Math.round(item.distance * 1000) + " м" : item.distance.toFixed(1) + " км"} от точки поиска</small></div>
+                <b className="card-arrow">↗</b>
               </button>
             ))}
-        </div>
+            {!loading && searched && filtered.length === 0 && <div className="empty-results"><p>Ничего не найдено</p><small>Измени категорию, запрос или радиус поиска.</small></div>}
+            {!loading && !searched && <div className="empty-results"><p>Карта готова к поиску</p><small>Выбери точку на карте и нажми «Искать в этой области».</small></div>}
+          </div>
+        </section>
 
-        <div className="sidebar-footer">
-          Данные © OpenStreetMap
-        </div>
+        <footer className="side-footer"><span>© SPORTSMAP RUSSIA</span><span>DATA: OPENSTREETMAP</span></footer>
       </aside>
 
-      <main className="map-container">
-        <MapContainer
-          center={mapPosition}
-          zoom={zoom}
-          zoomControl={true}
-          className="map"
-        >
-          <MapController position={mapPosition} zoom={zoom} />
-          <MapViewportTracker onChange={setMapPosition} />
-
-          <TileLayer
-            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-          />
-
-          <Marker position={position} icon={userIcon}>
-            <Popup>Стартовая точка / ваше местоположение</Popup>
-          </Marker>
-
-          {filteredFields.map((field) => (
-            <Marker
-              key={field.id}
-              position={[field.lat, field.lon]}
-              icon={makeSportIcon(field.category)}
-              eventHandlers={{
-                click: () => setSelectedField(field)
-              }}
-            >
-              <Popup>
-                <strong>{field.name}</strong>
-                <br />
-                {field.objectType}
-                <br />
-                {field.categoryLabel}
-                <br />
-                Расстояние: {field.distance.toFixed(2)} км
-              </Popup>
-            </Marker>
-          ))}
+      <main className="map-stage">
+        <MapContainer center={RUSSIA_VIEW} zoom={3.4} minZoom={2} maxZoom={19} zoomControl={false} className="leaflet-map">
+          <MapController focus={focus} zoom={zoom} />
+          <MapPicker onPick={(p) => { setSearchPoint(p); setSelected(null); }} onPan={setSearchPoint} />
+          <TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
+          <Marker position={searchPoint} icon={pointIcon}><Popup>Точка поиска. Нажми «Искать в этой области».</Popup></Marker>
+          <Circle center={searchPoint} radius={radius} pathOptions={{ color: "#16834b", weight: 1, fillColor: "#16834b", fillOpacity: 0.055, dashArray: "5 7" }} />
+          {filtered.map((item) => <Marker key={item.id} position={[item.lat, item.lon]} icon={iconFor(item.kind)} eventHandlers={{ click: () => setSelected(item) }}><Popup><strong>{item.name}</strong><br />{item.type}<br />{TYPES[item.kind].title}</Popup></Marker>)}
         </MapContainer>
 
-        <div className="map-top-card">
-          <div className="map-status">
-            <span className="status-dot" />
-            {loading
-              ? "Поиск спортивных объектов..."
-              : `Найдено объектов: ${filteredFields.length}`}
-          </div>
+        <div className="map-topbar">
+          <div className="map-location"><span className="location-pulse" /><div><strong>РОССИЯ</strong><small>ИНТЕРАКТИВНАЯ КАРТА</small></div></div>
+          <div className="map-top-actions"><span className="map-source">● ДАННЫЕ OPENSTREETMAP</span><button onClick={locateMe}>◎ Моя геопозиция</button></div>
         </div>
 
-        <button className="map-locate-button" onClick={locateUser}>
-          ◎
-        </button>
+        <div className="map-hint"><span>⌖</span><div><strong>Выбери точку на карте</strong><small>Нажми в любом месте, чтобы искать рядом</small></div></div>
 
-        {selectedField && (
-          <div className="selected-field">
-            <button
-              className="close-selected"
-              onClick={() => setSelectedField(null)}
-            >
-              ×
-            </button>
+        <div className="map-zoom-controls"><button onClick={() => setZoom((z) => Math.min(19, z + 1))}>＋</button><button onClick={() => setZoom((z) => Math.max(2, z - 1))}>−</button></div>
 
-            <span className="selected-label">Выбранный объект</span>
+        <div className="map-legend"><span><i className="legend-dot football" />Футбол</span><span><i className="legend-dot basketball" />Баскетбол</span><span><i className="legend-dot general" />Другие</span></div>
 
-            <h3>{selectedField.name}</h3>
+        {message && <div className={"toast " + (message.startsWith("Не удалось") ? "warning" : "")}>{loading ? <span className="toast-spinner" /> : <span>✦</span>}{message}</div>}
 
-            <p>
-              {CATEGORY_INFO[selectedField.category]?.icon}{" "}
-              {selectedField.objectType}
-            </p>
-            <p>
-              📍 {selectedField.distance.toFixed(2)} км от точки поиска
-            </p>
-            {selectedField.address && <p>Адрес: {selectedField.address}</p>}
-
-            <a
-              href={`https://www.google.com/maps/dir/?api=1&destination=${selectedField.lat},${selectedField.lon}`}
-              target="_blank"
-              rel="noreferrer"
-            >
-              Построить маршрут →
-            </a>
+        {selected && <section className="detail-panel">
+          <button className="detail-close" onClick={() => setSelected(null)}>×</button>
+          <div className="detail-kicker">КАРТОЧКА ОБЪЕКТА <span>#{selected.id.split("-").pop()}</span></div>
+          <div className="detail-title-row"><div className={"detail-icon " + selected.kind}>{TYPES[selected.kind].emoji}</div><div><h2>{selected.name}</h2><p>{selected.type}</p></div></div>
+          <div className="detail-tags"><span>{TYPES[selected.kind].title}</span><span>{selected.indoor.includes("Закрытая") ? "В помещении" : selected.indoor.includes("Открытая") ? "На открытом воздухе" : "Тип не указан"}</span></div>
+          <div className="detail-grid">
+            <InfoRow label="Вид спорта" value={selected.tags.sport ? String(selected.tags.sport).replaceAll(";", ", ") : TYPES[selected.kind].title} />
+            <InfoRow label="Формат игры" value={selected.format} />
+            <InfoRow label="Покрытие" value={selected.surface} />
+            <InfoRow label="Тип площадки" value={selected.indoor} />
+            <InfoRow label="Режим доступа" value={selected.access} />
+            <InfoRow label="Часы работы" value={selected.hours} />
+            <InfoRow label="Адрес" value={selected.address} />
+            <InfoRow label="Координаты" value={selected.lat.toFixed(5) + ", " + selected.lon.toFixed(5)} />
           </div>
-        )}
+          <div className="detail-note">Сведения показаны по тегам OpenStreetMap. Если поле не заполнено, это не означает, что объект закрыт или недоступен.</div>
+          <a className="route-link" href={"https://www.openstreetmap.org/?mlat=" + selected.lat + "&mlon=" + selected.lon + "#map=18/" + selected.lat + "/" + selected.lon} target="_blank" rel="noreferrer">Открыть объект на карте ↗</a>
+        </section>}
       </main>
     </div>
   );
